@@ -4814,15 +4814,19 @@ function updateFsModeButtons(){
   fsModeLogBtn.classList.toggle('on',   fsMode === 'log');
 }
 
-fsModeFinalBtn.onclick = ()=>{
-  fsMode = 'final';
+async function switchFsMode(nextMode){
+  if(fsMode===nextMode)return;
+  const token=++fsAutoStepToken;
+  stopCurrentAudio();stopPageLogReplay();
+  fsMode=nextMode;
   updateFsModeButtons();
-};
-
-fsModeLogBtn.onclick = ()=>{
-  fsMode = 'log';
-  updateFsModeButtons();
-};
+  restorePresentation();
+  if(nextMode==='log')await prepareArchiveFrames();
+  if(token!==fsAutoStepToken||!fs.classList.contains('show'))return;
+  playForCurrentFSPage();
+}
+fsModeFinalBtn.onclick=()=>void switchFsMode('final');
+fsModeLogBtn.onclick=()=>void switchFsMode('log');
 
 
 function updateFsAudioControls(){
@@ -4935,7 +4939,7 @@ function fsPlaybackTick(p,now){
     }
   }
   // 手動再生でも、描画または音声がまだ続いている場合だけ時計を更新。
-  if(p.failed||!p.audioDone||isPageLogPlaying||(autoPlaying&&p.auto))
+  if(!p.failed&&(!p.audioDone||isPageLogPlaying||(autoPlaying&&p.auto)))
     p.raf=requestAnimationFrame(t=>fsPlaybackTick(p,t));
   else p.raf=null;
 }
@@ -5052,6 +5056,7 @@ function stopCurrentAudio(){
 }
 function fsGoToPage(i){
   if(i<0||i>=spreads.length)return;
+  fsAutoStepToken++;
   stopRecordingIfActive('fsGoToPage');
   stopPreviewAudio();stopCurrentAudio();stopPageLogReplay();
   saveCur();loadSpread(i);drawFS();updateFsAudioControls();
@@ -5149,6 +5154,15 @@ if(fsSpeedSelect){
 fsPrev.onclick = ()=>{ prevPageFS(); };
 fsNext.onclick = ()=>{ nextPageFS(); };
 document.getElementById('fsReplayAudio').onclick=()=>{
+  // Safariなどが遅延再生を拒否した場合は、ユーザー操作で同じ時刻から再試行。
+  const p=fsPlayback;
+  if(p?.failed&&p.audio){
+    p.failed=false;p.started=false;p.lastWall=performance.now();
+    startNarration(p);
+    updateFsAudioControls();
+    if(p.raf==null)p.raf=requestAnimationFrame(t=>fsPlaybackTick(p,t));
+    return;
+  }
   if(autoPlaying)stopAutoPlay(false);
   if(spreads[cur]?.audioURL){
     if(fsMode==='log'){restorePresentation();playForCurrentFSPage()}
@@ -5283,6 +5297,7 @@ function openFS({skipInitialPlayback=false}={}){
 
 
 function closeFS(){
+  fsAutoStepToken++;
   stopAutoPlay?.();
   stopPageLogReplay();
   stopCurrentAudio?.();
@@ -5308,11 +5323,15 @@ function closeFS(){
 
 
 fsOpen.onclick=async()=>{
-  // Keep user gesture fullscreen prompt by opening first, then loading snapshots.
-  openFS();
-  if(fsMode==='log'){
+  const log=fsMode==='log';
+  // 完成絵はすぐ再生、ログは画像準備後に一度だけ同時再生する。
+  openFS({skipInitialPlayback:log});
+  if(log){
+    const token=fsAutoStepToken;
     await prepareArchiveFrames();
-    if(fs.classList.contains('show')){restorePresentation();playForCurrentFSPage()}
+    if(token===fsAutoStepToken&&fs.classList.contains('show')&&fsMode==='log'){
+      restorePresentation();playForCurrentFSPage();
+    }
   }
 };
 fsExit.onclick=closeFS;
@@ -5903,6 +5922,7 @@ function replayCurrentPageFromLog(speed = 1, fromSec = 0, toSec = null, sharedTi
   }
 
   let idx = 0;
+  let lastRenderedTime=-Infinity;
   const baseWall = performance.now();
   const s = startT;
   const e = endT;
@@ -5919,6 +5939,11 @@ function replayCurrentPageFromLog(speed = 1, fromSec = 0, toSec = null, sharedTi
     const now = performance.now();
     const elapsed = (now - baseWall) / 1000 * spd;
     const curT = Math.min(sharedTime?Math.max(s,sharedTime()):s+elapsed,e);
+    // 音声待機中に同じ絵とタイムラインを繰り返し描かない。
+    if(curT===lastRenderedTime&&curT<e){
+      pageLogReqId=requestAnimationFrame(step);return;
+    }
+    lastRenderedTime=curT;
 
     // この時刻までのイベントを適用
     while (idx < playEvents.length && playEvents[idx].page_time_sec <= curT){
