@@ -1209,7 +1209,7 @@ function logAction(type, detail = {}) {
         if (typeof lastG === 'number') {
           const dt = tGlobal - lastG;
           // マイナスや極端に大きい(=しばらく放置)時間は無視
-          if (dt > 0 && dt < 60) {
+          if (dt > 0 && (dt < 60 || (typeof activeRecording!=='undefined'&&activeRecording?.spread===spreads[page-1]))) {
             pageLocalTime[page] += dt;
           }
         }
@@ -4832,20 +4832,112 @@ function updateFsAudioControls(){
   if(status)status.textContent=spreadLabel(sp,cur)+'：'+(has?'音声あり':'音声なし');
   if(replay)replay.disabled=!has;
 }
+// 音声と描画は同じページ時間を参照する。音声がバッファ中は絵も止める。
+// 音声なしの区間は実時間×再生速度、音声区間は audio.currentTime が時計。
+let fsPlayback=null;
+function applyFsAudioSpeed(audio){
+  if(!audio)return;
+  audio.defaultPlaybackRate=fsLogSpeed;
+  audio.playbackRate=fsLogSpeed;
+  if('preservesPitch' in audio)audio.preservesPitch=true;
+  if('webkitPreservesPitch' in audio)audio.webkitPreservesPitch=true;
+}
+function narrationStartTime(pageIndex,rangeStart){
+  const evs=actionLog.filter(e=>replayEventMatchesPage(e,pageIndex));
+  let pending=null,recorded=null,lastVisual=-Infinity;
+  for(const ev of evs){
+    const t=Number(ev.page_time_sec);
+    if(ev.type==='audioRecordStart'&&Number.isFinite(t))pending=t;
+    else if(ev.type==='audioRecordStop'&&pending!==null){recorded=pending;pending=null}
+    else if(ev.type==='audioDelete'){recorded=null;pending=null}
+    if((ev.type==='drawStart'||ev.type==='drawMove'||ev.type==='drawEnd'||
+        SCENE_CAPTURE_EVENTS.has(ev.type))&&Number.isFinite(t))lastVisual=Math.max(lastVisual,t);
+  }
+  // 後から完成絵にナレーションを録音した作品は、従来どおり描画範囲の先頭から。
+  // 同時録音は録音開始時のページ時間に正しく配置する。
+  return recorded!==null&&recorded<lastVisual?Math.max(0,recorded):rangeStart;
+}
+function cancelFsPlayback(){
+  const p=fsPlayback;
+  fsPlayback=null;
+  if(p&&p.raf!=null)cancelAnimationFrame(p.raf);
+}
+function startNarration(p){
+  if(!p.audio||p.started||fsPlayback!==p)return;
+  p.started=true;
+  p.time=Math.max(p.time,p.audioStart);
+  const offset=Math.max(0,p.time-p.audioStart);
+  const audio=p.audio;
+  const begin=()=>{
+    if(fsPlayback!==p)return;
+    const duration=audio.duration;
+    if(Number.isFinite(duration)&&offset>=duration&&offset>0){
+      p.audioDone=true;p.lastWall=performance.now();return;
+    }
+    if(offset>0){
+      try{audio.currentTime=offset}catch(e){fail(e);return}
+    }
+    applyFsAudioSpeed(audio);
+    audio.play().catch(fail);
+  };
+  const fail=e=>{
+    if(fsPlayback!==p)return;
+    console.warn('音声再生失敗',e);
+    p.failed=true;
+    const status=document.getElementById('fsAudioStatus');
+    if(status)status.textContent='音声を再生できません。「♪ 音声再生」で再試行してください';
+    // 再生拒否時は絵だけ進めず、利用者の再操作を待つ。
+  };
+  audio.addEventListener('error',fail,{once:true});
+  audio.addEventListener('ended',()=>{
+    if(fsPlayback!==p)return;
+    p.time=Math.max(p.time,p.audioStart+audio.currentTime);
+    p.audioDone=true;p.lastWall=performance.now();
+  },{once:true});
+  if(offset>0&&audio.readyState<1)audio.addEventListener('loadedmetadata',begin,{once:true});
+  else begin();
+}
 function playCurrentPageAudio(){
+  // 「音声再生」も共通の速度設定を使用する。
   stopCurrentAudio();
   const sp=spreads[cur];
   if(!sp?.audioURL){updateFsAudioControls();return null}
   const audio=new Audio(sp.audioURL);currentAudio=audio;
-  audio.onended=()=>{if(currentAudio===audio){currentAudio=null;updateFsAudioControls()}};
-  audio.onerror=()=>{if(currentAudio===audio){currentAudio=null;updateFsAudioControls()}};
+  applyFsAudioSpeed(audio);
   hookAudioToFsRecorder(audio);
-  audio.play().catch(e=>{
-    console.warn('音声再生失敗',e);
-    audio.dispatchEvent(new Event('error'));
-  });
+  audio.play().catch(e=>console.warn('音声再生失敗',e));
   updateFsAudioControls();
   return audio;
+}
+function fsPlaybackTick(p,now){
+  if(fsPlayback!==p)return;
+  const dt=Math.max(0,(now-p.lastWall)/1000);
+  p.lastWall=now;
+  if(!p.failed){
+    if(p.audio&&!p.audioDone){
+      if(!p.started){
+        p.time=Math.min(p.audioStart,p.time+dt*fsLogSpeed);
+        if(p.time>=p.audioStart)startNarration(p);
+      }else{
+        // currentTime は読み込み待ち・バッファ待ちには進まない。
+        // 録音の実時間をページ内時間に変換するため、速度変更でも同期が崩れない。
+        const t=p.audioStart+p.audio.currentTime;
+        if(Number.isFinite(t))p.time=Math.max(p.time,t);
+      }
+    }else{
+      p.time+=dt*fsLogSpeed;
+    }
+    const elapsedEnough=p.time>=p.minEnd;
+    const visualDone=p.mode==='final'||!isPageLogPlaying;
+    if(autoPlaying&&p.auto&&p.audioDone&&visualDone&&elapsedEnough){
+      if(cur>=spreads.length-1){stopAutoPlay(true);return}
+      fsGoToPage(cur+1);runFsAutoStep();return;
+    }
+  }
+  // 手動再生でも、描画または音声がまだ続いている場合だけ時計を更新。
+  if(p.failed||!p.audioDone||isPageLogPlaying||(autoPlaying&&p.auto))
+    p.raf=requestAnimationFrame(t=>fsPlaybackTick(p,t));
+  else p.raf=null;
 }
 
 function fitFS(){ fsCanvas.width=window.innerWidth; fsCanvas.height=window.innerHeight; }
@@ -4901,8 +4993,10 @@ function drawFS(){
     });
     cc.restore();
 
-    if (spreads[cur].paintOff) cc.drawImage(spreads[cur].paintOff, 0, 0);
-    else                       cc.drawImage(paintCvs, 0, 0);
+    // 描画再生中は更新中のキャンバス。保存済み静止画で隠さない。
+    if(fsMode==='log'&&isPageLogPlaying)cc.drawImage(paintCvs,0,0);
+    else if(spreads[cur].paintOff)cc.drawImage(spreads[cur].paintOff,0,0);
+    else cc.drawImage(paintCvs,0,0);
 
     pageCanvas = comp;
   }
@@ -4921,23 +5015,36 @@ function drawFS(){
 // ★ モードに応じた「このページの再生」
 function playForCurrentFSPage(){
   stopCurrentAudio();
-
-  if (fsMode === 'log'){
-    // ログから絵を再生しつつ音声も再生
-    // 読みきかせ用の速度 fsLogSpeed を使用
-    const spd = fsLogSpeed || 1;
-    replayCurrentPageFromLog(spd, tlViewStart, tlViewEnd);
-    return playCurrentPageAudio();
-  }else{
-    // 完成版の絵（静止画）＋音声だけ
-    drawFS();                // 念のため最新を描画
-    return playCurrentPageAudio();
+  stopPageLogReplay();
+  const sp=spreads[cur];
+  if(!sp)return null;
+  const start=fsMode==='log'?Math.max(0,tlViewStart||0):0;
+  const end=fsMode==='log'?Math.max(start,tlViewEnd||0):start;
+  const audio=sp.audioURL?new Audio(sp.audioURL):null;
+  if(audio){
+    currentAudio=audio;
+    audio.preload='auto';
+    applyFsAudioSpeed(audio);
+    hookAudioToFsRecorder(audio);
   }
+  const onset=audio&&fsMode==='log'?narrationStartTime(cur,start):start;
+  const p={audio,audioStart:onset,started:false,audioDone:!audio,
+    mode:fsMode,time:start,lastWall:performance.now(),
+    minEnd:audio?start:(end>start?end:start+2),
+    auto:autoPlaying,failed:false,raf:null};
+  fsPlayback=p;
+  if(fsMode==='log'){
+    replayCurrentPageFromLog(fsLogSpeed,start,end,()=>p.time);
+  }else drawFS();
+  if(audio&&start>=onset)startNarration(p);
+  updateFsAudioControls();
+  p.raf=requestAnimationFrame(t=>fsPlaybackTick(p,t));
+  return audio;
 }
 
 
-
 function stopCurrentAudio(){
+  cancelFsPlayback();
   if(!currentAudio)return;
   const audio=currentAudio;currentAudio=null;
   audio.onended=null;audio.onerror=null;
@@ -4988,114 +5095,10 @@ const fsSpeedSelect = document.getElementById('fsSpeed');
 
 // ★ 1ページ分の自動再生処理（完成絵＋音声 / おえかき再生＋音声 共通）
 function runFsAutoStep(){
-  if (!autoPlaying) return;
-
-  const pageIndex = cur;              // 0: 表紙 … 最後: 裏表紙
-  const stepToken=++fsAutoStepToken;
-  const sp        = spreads[pageIndex];
-  const mode      = fsMode;           // 'final' or 'log'
-
-  if (!sp){
-    // 安全のため
-    stopAutoPlay(true);
-    return;
-  }
-
-  // このページの再生を開始（完成絵 or おえかき＋音声）
-  // ここで描画やログ再生もまとめて始まる
-  const audio = playForCurrentFSPage();  // HTMLAudioElement か null
-
-  // ページ送り共通処理
-  function goNextPage(){
-    if (!autoPlaying) return;
-    if (cur !== pageIndex || stepToken !== fsAutoStepToken) return; // 古いタイマー無効化
-
-    if (pageIndex >= spreads.length - 1){
-      // 裏表紙まで再生し終えた
-      stopAutoPlay(true);            // ★ ここで録画停止 → 保存ボタン有効化
-      return;
-    }
-
-    fsGoToPage(pageIndex + 1);
-    runFsAutoStep();                 // 次のページも同じロジックで
-  }
-
-  // ===== 1) 完成絵＋音声モード =====
-  if (mode === 'final'){
-    if (audio){
-      // 音声がある → 終了したら次ページへ
-      audio.onended = () => {
-        audio.onended = null;
-        goNextPage();
-      };
-    } else {
-      // 音声がない → 2秒だけ表示して次へ
-      setTimeout(() => {
-        goNextPage();
-      }, 2000);
-    }
-    return;
-  }
-
-  // ===== 2) おえかき再生＋音声モード (fsMode === 'log') =====
-
-  // 再生開始・終了位置から「描画の再生時間」を fsLogSpeed に応じて計算
-  let drawDurMs = 0;
-  if (sp){
-    const s = (typeof sp.playStart === 'number') ? sp.playStart : 0;
-    let   e = (typeof sp.playEnd   === 'number')
-                ? sp.playEnd
-                : (typeof sp.pageTimeMax === 'number' ? sp.pageTimeMax : s);
-
-    if (e < s) e = s;
-
-    const speed = fsLogSpeed || 1;
-    drawDurMs = (e - s) / speed * 1000;   // ミリ秒
-  }
-
-  // 「音声」「描画」どちらが長いかにあわせて次ページへ進む
-  let audioDone = !audio;
-  let drawDone  = (drawDurMs <= 0);
-  let finished  = false;
-
-  function tryAdvance(){
-    if (finished) return;
-    if (!autoPlaying) return;
-    if (cur !== pageIndex || stepToken !== fsAutoStepToken) return;
-
-    if (audioDone && drawDone){
-      finished = true;
-      goNextPage();
-    }
-  }
-
-  // 音声側：終わったらフラグを立てる
-  if (audio){
-    audio.onended = () => {
-      audio.onended = null;
-      audioDone = true;
-      tryAdvance();
-    };
-  }
-
-  // 描画側：計算した時間だけ待つ
-  if (drawDurMs > 0){
-    setTimeout(() => {
-      drawDone = true;
-      tryAdvance();
-    }, drawDurMs);
-  }
-
-  // 音声も描画も実質ゼロの場合は、保険で2秒待ってから進む
-  if (!audio && drawDurMs <= 0){
-    setTimeout(() => {
-      audioDone = true;
-      drawDone  = true;
-      tryAdvance();
-    }, 2000);
-  }
+  if(!autoPlaying)return;
+  // 固定タイマーは廃止。音声終了と描画終了を共通時計から監視する。
+  playForCurrentFSPage();
 }
-
 
 
 // ★ 保存ボタンの動作：録画済みの動画をダウンロード
@@ -5135,7 +5138,10 @@ if(fsSpeedSelect){
   fsSpeedSelect.addEventListener('change', ()=>{
     const v = parseFloat(fsSpeedSelect.value);
     if(!isNaN(v) && v > 0){
+      // 現在の再生位置のまま速度を変更する（次ページまで待たない）。
+      if(fsPlayback)fsPlayback.lastWall=performance.now();
       fsLogSpeed = v;
+      applyFsAudioSpeed(currentAudio);
     }
   });
 }
@@ -5144,7 +5150,10 @@ fsPrev.onclick = ()=>{ prevPageFS(); };
 fsNext.onclick = ()=>{ nextPageFS(); };
 document.getElementById('fsReplayAudio').onclick=()=>{
   if(autoPlaying)stopAutoPlay(false);
-  if(spreads[cur]?.audioURL)playCurrentPageAudio();
+  if(spreads[cur]?.audioURL){
+    if(fsMode==='log'){restorePresentation();playForCurrentFSPage()}
+    else playForCurrentFSPage();
+  }
 };
 
 // ★ 読み聞かせモードの自動再生開始
@@ -5844,7 +5853,7 @@ let replayRangeEnd       = 0;
  * このページの操作ログを「ページ時間 startSec〜endSec」だけ再生
  * speed は再生速度（1=等速）
  */
-function replayCurrentPageFromLog(speed = 1, fromSec = 0, toSec = null){
+function replayCurrentPageFromLog(speed = 1, fromSec = 0, toSec = null, sharedTime = null){
   // まず既存の再生を止める
   stopPageLogReplay();
 
@@ -5909,7 +5918,7 @@ function replayCurrentPageFromLog(speed = 1, fromSec = 0, toSec = null){
     }
     const now = performance.now();
     const elapsed = (now - baseWall) / 1000 * spd;
-    const curT = Math.min(s + elapsed, e);
+    const curT = Math.min(sharedTime?Math.max(s,sharedTime()):s+elapsed,e);
 
     // この時刻までのイベントを適用
     while (idx < playEvents.length && playEvents[idx].page_time_sec <= curT){
@@ -6981,7 +6990,7 @@ saveLogBtn.onclick = () => {
       <li>ページ別の音声録音、試聴、削除・再録音、音声ファイル保存と読み聞かせでの再生。ページ下のタイムラインには「音声あり／なし／録音中」を表示します。</li>
       <li>「作品を保存」で絵・写真・録音・操作過程を1つの .ehon ファイルとして保存し、「作品を開く」で復元できます。</li>
       <li>「QRで共有」でiPhoneやAndroidへ作品を送信できます。Wi-Fiと4G/5G間で接続できないときは中継通信も試行しますが、ネットワークによっては失敗します。その場合は「通信できない場合：作品ファイルを保存」から .ehon を保存し、PairDrop（外部サービス）やクラウドストレージで送ってください。</li>
-      <li>「作品を再生」では表紙から制作過程と各ページの音声を自動再生します。</li>
+      <li>「作品を再生」では表紙から制作過程と各ページの音声を自動再生します。再生速度を変えると音声と描画が同じ倍率で変わり、描きながら録音した場合は録音開始時刻も合わせます。</li>
       <li>全画面の読み聞かせ表示と、絵本全体のPDF保存</li>
     </ul>
 
