@@ -580,6 +580,15 @@ canvas{display:block;touch-action:none}
   pointer-events:none;
   backdrop-filter:blur(5px);
 }
+.app-copyright a{
+  color:inherit;
+  text-decoration:none;
+  pointer-events:auto;
+}
+.app-copyright a:hover,.app-copyright a:focus-visible{
+  text-decoration:underline;
+  text-underline-offset:2px;
+}
 @media (max-width:720px){
   .app-title-label{font-size:15px}
   .app-brand-icon{width:34px;height:34px}
@@ -638,16 +647,22 @@ canvas{display:block;touch-action:none}
   </button>
 
   <!-- ★ Undoボタン -->
-  <button id="btnUndo" class="btn icon" title="1つ前の状態に戻す（Undo）">
+  <button id="btnUndo" class="btn icon" type="button" title="1つ前の状態に戻す（Undo）" aria-label="1つ前の状態に戻す（Undo）">
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M9 7L5 11l4 4"></path>
-      <path d="M19 17a7 7 0 0 0-7-7H5"></path>
+      <path d="M9 5 4 10l5 5"/>
+      <path d="M4 10h10a5 5 0 0 1 0 10h-3"/>
     </svg>
   </button>
 
   <!-- ★ 爆竹（ページ全消し）ボタン -->
-  <button id="btnExplode" class="btn icon" title="ゴミ箱：見開きの絵と画像をすべて消す（確認あり）" aria-label="ゴミ箱：見開きの絵と画像をすべて消す（確認あり）">
-    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M9 7V5h6v2M7 7l1 13h8l1-13M10 11v6M14 11v6"/></svg>
+  <button id="btnExplode" class="btn icon" type="button" title="爆弾：見開きの絵と画像をすべて消す（確認あり）" aria-label="爆弾：見開きの絵と画像をすべて消す（確認あり）">
+    <svg viewBox="0 0 24 24" aria-hidden="true">
+      <path d="M13.7 7.7a7.2 7.2 0 1 0 3.6 3.6"/>
+      <path d="m13.7 7.7 2-2 3.6 3.6-2 2"/>
+      <path d="m17.5 7.5 1.5-1.5a2 2 0 0 0 0-3"/>
+      <path d="M22 2v1.5M21.5 6h1"/>
+      <path d="M6.2 13.5a3.4 3.4 0 0 1 2.1-2.5"/>
+    </svg>
   </button>
 
   <!-- 区切り -->
@@ -671,9 +686,11 @@ canvas{display:block;touch-action:none}
   <!-- スポイト -->
   <button id="eyedropperBtn" class="btn icon" title="スポイト：画面内の色を取得" aria-label="スポイト：画面内の色を取得">
     <svg viewBox="0 0 24 24" aria-hidden="true">
-      <path d="M16.5 3a2.4 2.4 0 0 1 3.4 0l1.1 1.1a2.4 2.4 0 0 1 0 3.4l-1.8 1.8-4.5-4.5Z"/>
-      <path d="m14.7 4.8-2.6 2.6 4.5 4.5 2.6-2.6M12.1 7.4l-7.6 9.3-.5 3.3 3.3-.5 9.3-7.6"/>
-      <path d="m4.9 16.4 3.7 3.7M3 22h5"/>
+      <g transform="rotate(45 12 12)">
+        <path d="M9 8V4.5a3 3 0 0 1 6 0V8"/>
+        <rect x="8" y="8" width="8" height="3" rx="1"/>
+        <path d="M10 11v7l2 3.5 2-3.5v-7"/>
+      </g>
     </svg>
   </button>
 
@@ -2358,8 +2375,11 @@ btnExplode.onclick = ()=>{
   // Undo 用に保存
   pushHistoryForCurrentSpread();
 
-  // 先に爆竹アニメ → 終わったら本当に消す
-  playExplode(()=>{
+  // 確認したページを直ちに消去し、アニメーションは表示だけにする。
+  // アニメーション中のページ移動で別ページを消さないようにする。
+  {
+    cancelStrokeCapture();
+    sel=-1;
     // ペンで描いたレイヤーをクリア
     pc.clearRect(0,0,W,H);
     spreads[cur].paintOff = null;
@@ -2400,7 +2420,8 @@ btnExplode.onclick = ()=>{
     if (typeof recomputeTimelineForPage === 'function') {
       recomputeTimelineForPage(pageNo);
     }
-  });
+  }
+  playExplode();
 };
 
 
@@ -6953,7 +6974,7 @@ saveLogBtn.onclick = () => {
     <h3>主な特徴</h3>
     <ul>
       <li>クレヨン・水彩・カリグラフィーなどの描画と、色・太さの調整</li>
-      <li>スポイト、消しゴム、Undo、ページ全体のクリア</li>
+      <li>スポイト、消しゴム、Undo、爆弾ボタンによる見開き全体のクリア（背景色と録音は保持）</li>
       <li>写真・画像の取り込み（ページに収まるよう自動縮小）、移動・回転・拡大縮小、スタンプ。iPad・iPhoneのカメラも動画を見ながらなげなわ切り抜きでき、映像停止時は「▶ 映像を再開」で復帰できます。</li>
       <li>カメラ／画像からのなげなわ切り抜き</li>
       <li>見開きページの追加・削除</li>
@@ -6983,7 +7004,7 @@ saveLogBtn.onclick = () => {
   </div>
 </div>
 
-<div class="app-copyright">Science Comunication Design Laboratory, Kagawa University</div>
+<div class="app-copyright">&copy; 2025 <a href="https://www.eng.kagawa-u.ac.jp/~osaki/" target="_blank" rel="noopener noreferrer">Science Communication Design Laboratory</a>, Kagawa University</div>
 
 <script>
 (() => {
